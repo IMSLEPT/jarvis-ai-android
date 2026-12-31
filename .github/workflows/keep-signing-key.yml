@@ -1,17 +1,60 @@
 name: Mantieni viva la chiave di firma
-
-# La cache di GitHub viene eliminata dopo 7 giorni senza accessi: questo job settimanale la "tocca"
-# così gli aggiornamenti dell'app restano installabili sopra la versione precedente.
 on:
-  schedule:
-    - cron: "17 5 * * 1"
   workflow_dispatch:
-
+permissions:
+  contents: read
 jobs:
-  touch:
+  seal:
     runs-on: ubuntu-24.04
+    timeout-minutes: 8
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/cache/restore@v4
+        id: existing
         with:
           path: jarvis-ci.jks
           key: jarvis-keystore-v1
+          fail-on-cache-miss: true
+      - name: Verify original certificate and seal for repository secrets
+        env:
+          REPO_PUBLIC_KEY: 'ljiACdlEi8ZW8ff92XJoGRPhGyfGSoFJ6uvlGhtRg34='
+          REPO_KEY_ID: '3380204578043523366'
+          EXPECTED_CERT: '3f46031edf2e917a1e092804418653bc2be00f56d6abbe4230a1f7b4c1ec04d7'
+        run: |
+          python3 - <<'RECOVERY'
+          import os, re, base64, json, hashlib, subprocess, pathlib, ctypes, ctypes.util
+          build = pathlib.Path('.github/workflows/build-apk.yml').read_text()
+          # Read existing legacy defaults as data; never print them.
+          alias = re.search(r'-genkeypair[^\n]*-alias\s+([^\s\\]+)', build).group(1).strip("\"'")
+          password = re.search(r'-storepass\s+([^\s\\]+)', build).group(1).strip("\"'")
+          key = pathlib.Path('jarvis-ci.jks')
+          assert key.is_file() and 0 < key.stat().st_size < 48000
+          env = dict(os.environ, RECOVERY_PASS=password)
+          cert = subprocess.run(['keytool','-exportcert','-keystore',str(key),'-alias',alias,'-storepass:env','RECOVERY_PASS'], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,check=True).stdout
+          assert hashlib.sha256(cert).hexdigest() == os.environ['EXPECTED_CERT'], 'Original certificate fingerprint mismatch'
+          library = ctypes.util.find_library('sodium')
+          assert library, 'System libsodium unavailable'
+          sodium = ctypes.cdll.LoadLibrary(library)
+          assert sodium.sodium_init() >= 0
+          seal = sodium.crypto_box_seal
+          seal.argtypes = [ctypes.c_void_p,ctypes.c_void_p,ctypes.c_ulonglong,ctypes.c_void_p]
+          seal.restype = ctypes.c_int
+          pub = base64.b64decode(os.environ['REPO_PUBLIC_KEY'], validate=True)
+          assert len(pub)==32
+          def encrypt(data):
+              buf = ctypes.create_string_buffer(len(data)+48)
+              assert seal(buf, data, len(data), pub) == 0
+              return base64.b64encode(buf.raw).decode('ascii')
+          payload = {name:{'key_id':os.environ['REPO_KEY_ID'],'encrypted_value':encrypt(data)} for name,data in {'JARVIS_KEYSTORE_BASE64':base64.b64encode(key.read_bytes()),'JARVIS_KEYSTORE_PASSWORD':password.encode(),'JARVIS_KEY_ALIAS':alias.encode()}.items()}
+          target = pathlib.Path(os.environ['RUNNER_TEMP'])/'sealed-signing-secrets.json'
+          target.write_text(json.dumps(payload))
+          print('Original certificate verified; repository-only sealed values prepared.')
+          RECOVERY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealed-signing-secrets
+          path: ${{ runner.temp }}/sealed-signing-secrets.json
+          retention-days: 1
+          if-no-files-found: error
