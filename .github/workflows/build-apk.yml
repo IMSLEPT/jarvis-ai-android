@@ -41,41 +41,26 @@ jobs:
           cp /tmp/sherpa/jniLibs/arm64-v8a/libonnxruntime.so app/src/main/jniLibs/arm64-v8a/
           ls -la app/src/main/jniLibs/arm64-v8a
 
-      # Chiave di firma: 1) secret GitHub (consigliato, stabile) 2) keystore in cache (stabile finché la cache vive)
-      - name: Ripristina keystore da cache
-        id: kscache
-        uses: actions/cache@v4
-        with:
-          path: jarvis-ci.jks
-          key: jarvis-keystore-v1
-
-      - name: Prepara firma
+      # Firma obbligatoria: solo la chiave originale recuperata dai segreti.
+      - name: Prepara firma originale e verifica certificato
         env:
           KS_B64: ${{ secrets.JARVIS_KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.JARVIS_KEYSTORE_PASSWORD }}
           KS_ALIAS: ${{ secrets.JARVIS_KEY_ALIAS }}
+        shell: bash
         run: |
-          if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/jarvis.jks"
-            echo "JARVIS_KEYSTORE_FILE=$RUNNER_TEMP/jarvis.jks" >> "$GITHUB_ENV"
-            echo "JARVIS_KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
-            echo "JARVIS_KEY_ALIAS=$KS_ALIAS" >> "$GITHUB_ENV"
-            echo "JARVIS_KEY_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
-            echo "Firma: keystore da secret"
-          else
-            if [ ! -f jarvis-ci.jks ]; then
-              keytool -genkeypair -v -keystore jarvis-ci.jks -storetype PKCS12 -alias jarvis \
-                -keyalg RSA -keysize 3072 -validity 10950 -storepass "jarvis-ci-pass" -keypass "jarvis-ci-pass" \
-                -dname "CN=Jarvis AI personale, O=Personale, C=IT"
-              echo "Firma: nuovo keystore generato (verrà messo in cache)"
-            else
-              echo "Firma: keystore da cache"
-            fi
-            echo "JARVIS_KEYSTORE_FILE=$GITHUB_WORKSPACE/jarvis-ci.jks" >> "$GITHUB_ENV"
-            echo "JARVIS_KEYSTORE_PASSWORD=jarvis-ci-pass" >> "$GITHUB_ENV"
-            echo "JARVIS_KEY_ALIAS=jarvis" >> "$GITHUB_ENV"
-            echo "JARVIS_KEY_PASSWORD=jarvis-ci-pass" >> "$GITHUB_ENV"
-          fi
+          set -euo pipefail
+          test -n "$KS_B64" && test -n "$KS_PASS" && test -n "$KS_ALIAS" || { echo 'Segreti di firma mancanti: build interrotta'; exit 1; }
+          umask 077
+          keystore="$RUNNER_TEMP/jarvis.jks"
+          printf '%s' "$KS_B64" | base64 -d > "$keystore"
+          cert=$(mktemp)
+          trap 'rm -f "$cert"' EXIT
+          keytool -exportcert -keystore "$keystore" -alias "$KS_ALIAS" -storepass:env KS_PASS -file "$cert" >/dev/null 2>&1
+          fingerprint=$(sha256sum "$cert" | cut -d' ' -f1)
+          test "$fingerprint" = '3f46031edf2e917a1e092804418653bc2be00f56d6abbe4230a1f7b4c1ec04d7' || { echo 'Firma diversa da quella originale: build interrotta'; exit 1; }
+          printf 'JARVIS_KEYSTORE_FILE=%s\nJARVIS_KEYSTORE_PASSWORD=%s\nJARVIS_KEY_ALIAS=%s\nJARVIS_KEY_PASSWORD=%s\n' "$keystore" "$KS_PASS" "$KS_ALIAS" "$KS_PASS" >> "$GITHUB_ENV"
+          echo 'Firma originale verificata'
 
       - name: Build APK release
         id: build
